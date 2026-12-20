@@ -2,15 +2,13 @@
 
 from dataclasses import dataclass
 from datetime import datetime
-import hashlib
 import os
 from pathlib import Path
 import re
-import stat
-from tempfile import NamedTemporaryFile
 from urllib.parse import quote
 
-STATUSES = ("todo", "doing", "done")
+from vault_adapter import STATUSES
+from vault_fs import apply_section, compare, create, digest, file_digest, replace, write_new
 STUDY = Path("projects/учеба/задания")
 INDEX = Path("projects/учеба/index.md")
 TEMPLATE = Path("templates/задание.md")
@@ -158,15 +156,6 @@ class Card:
     score: int | None
 
 
-def digest(raw: bytes) -> str:
-    return hashlib.sha256(raw).hexdigest()
-
-
-def file_digest(path: Path) -> str:
-    with path.open("rb") as file:
-        return hashlib.file_digest(file, "sha256").hexdigest()
-
-
 def split_sections(source: str):
     masked = FENCE.sub(lambda match: re.sub(r"[^\r\n]", " ", match[0]), source)
     headers = list(HEADER.finditer(masked))
@@ -270,7 +259,8 @@ def order(card: Card):
     return card.score is None, -(card.score or 0), card.title.casefold(), str(card.path)
 
 
-def discover(root: Path):
+def discover(root: Path, parser=None):
+    parser = parser or parse_card
     cards, warnings = [], []
     kinds = custom_type_paths(root)
     def walk_error(exc):
@@ -287,7 +277,7 @@ def discover(root: Path):
             try:
                 if not path.is_file() or path.stat().st_size > 2_000_000:
                     continue
-                card = parse_card(path, path.read_bytes(), root, kinds)
+                card = parser(path, path.read_bytes(), root, kinds)
                 if card:
                     cards.append(card)
             except (OSError, ValueError) as exc:
@@ -295,50 +285,22 @@ def discover(root: Path):
     return sorted(cards, key=order), warnings
 
 
-def compare(path: Path, expected: bytes):
-    if path.is_symlink() or path.read_bytes() != expected:
-        raise ValueError("Файл изменился на диске. Обновите доску и повторите действие.")
-
-
-def write_new(path: Path, raw: bytes):
-    with path.open("xb") as destination:
-        try:
-            destination.write(raw)
-            destination.flush()
-            os.fsync(destination.fileno())
-        except OSError:
-            path.unlink()
-            raise
-
-
-def replace(path: Path, expected: bytes, raw: bytes):
-    compare(path, expected)
-    permissions = stat.S_IMODE(path.stat().st_mode)
-    with NamedTemporaryFile(dir=path.parent, delete=False) as pending:
-        temporary = Path(pending.name)
-        try:
-            pending.write(raw)
-            pending.flush()
-            os.fsync(pending.fileno())
-            temporary.chmod(permissions)
-            compare(path, expected)
-            temporary.replace(path)
-        finally:
-            temporary.unlink(missing_ok=True)
-
-
-def move(card: Card, destination: str):
+def moved_bytes(card: Card, destination: str):
     if destination not in STATUSES:
         raise ValueError("Неизвестный статус.")
     source = card.raw.decode("utf-8")
     start, end = card.status_span
-    updated = (source[:start] + destination + source[end:]).encode("utf-8")
-    replace(card.path, card.raw, updated)
-    return updated
+    return (source[:start] + destination + source[end:]).encode("utf-8")
+
+
+def move(card: Card, destination: str):
+    raw = moved_bytes(card, destination)
+    replace(card.path, card.raw, raw)
+    return raw
 
 
 
-def set_archived(card: Card, archived: bool):
+def archived_bytes(card: Card, archived: bool):
     if card.archived == archived:
         return card.raw
     source = card.raw.decode("utf-8")
@@ -349,9 +311,15 @@ def set_archived(card: Card, archived: bool):
         source += newline + ARCHIVE_MARK + newline
     else:
         source = ARCHIVE_LINE.sub("", source, count=1)
-    raw = source.encode("utf-8")
-    replace(card.path, card.raw, raw)
+    return source.encode("utf-8")
+
+
+def set_archived(card: Card, archived: bool):
+    raw = archived_bytes(card, archived)
+    if raw != card.raw:
+        replace(card.path, card.raw, raw)
     return raw
+
 
 def stamp(message: str) -> str:
     date = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
@@ -412,7 +380,7 @@ def updated_bytes(card: Card, fields: dict, note: str, status=None):
     return source.encode("utf-8")
 
 
-def append_journal(card: Card, note: str):
+def journal_bytes(card: Card, note: str):
     """Append one journal entry without rewriting any other fields."""
     note = note.strip()
     if not note or card.archived:
@@ -435,6 +403,11 @@ def append_journal(card: Card, note: str):
     else:
         separator = newline if source.endswith(newline) else newline * 2
         raw = (source + separator + "## Канбан" + newline * 2 + "### Журнал" + newline * 2 + entry).encode("utf-8")
+    return raw
+
+
+def append_journal(card: Card, note: str):
+    raw = journal_bytes(card, note)
     replace(card.path, card.raw, raw)
     return raw
 
@@ -577,46 +550,3 @@ def plan_section(root: Path, name: str, kind: SectionType):
     return Section(folder.relative_to(root)), edits
 
 
-def apply_section(edits: dict):
-    paths_created = []
-    directories_created = []
-    completed = []
-    try:
-        for path, (before, after) in edits.items():
-            if before is not None:
-                replace(path, before, after)
-                completed.append((path, before, after))
-                continue
-            ancestors = []
-            folder = path.parent
-            while not folder.exists():
-                ancestors.append(folder)
-                folder = folder.parent
-            for folder in reversed(ancestors):
-                folder.mkdir()
-                directories_created.append(folder)
-            write_new(path, after)
-            paths_created.append((path, after))
-    except (ValueError, OSError):
-        for path, before, after in reversed(completed):
-            if path.is_file() and not path.is_symlink() and path.read_bytes() == after:
-                replace(path, after, before)
-        for path, after in reversed(paths_created):
-            if path.is_file() and not path.is_symlink() and path.read_bytes() == after:
-                path.unlink()
-        for folder in reversed(directories_created):
-            if not any(folder.iterdir()):
-                folder.rmdir()
-        raise
-
-def create(edits: dict):
-    paths = list(edits)
-    path = paths[0]
-    write_new(path, edits[path][1])
-    try:
-        for index in paths[1:]:
-            replace(index, *edits[index])
-    except (OSError, ValueError):
-        if not path.is_symlink() and path.read_bytes() == edits[path][1]:
-            path.unlink()
-        raise

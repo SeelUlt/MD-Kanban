@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from threading import Timer
 from urllib.parse import urlsplit
 
-from cards import file_digest
+from vault_fs import file_digest
 
 
 class GitError(RuntimeError):

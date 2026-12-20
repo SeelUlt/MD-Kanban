@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import re
 
-import cards
+from vault_fs import apply_section
 from git_sync import GitError, git, github_auth, repository, remote_info
 
 COLORS_FILE = Path('.md-kanban-colors.json')
@@ -84,7 +84,7 @@ def standard_base(root):
     if not root.is_dir() or any(root.iterdir()):
         raise ValueError('Для новой базы выберите пустую папку.')
     edits = {root / name: (None, value.encode()) for name, value in STANDARD_FILES.items()}
-    cards.apply_section(edits)
+    apply_section(edits)
     return {path: after for path, (_, after) in edits.items()}
 
 
@@ -188,3 +188,10 @@ def prepare_base(root, mode, url, login, token, report=lambda *_: None):
     if url:
         configure_remote(root, url, login, token)
     return {}
+
+
+def training_base(root):
+    """Seed the disposable standard-format tutorial."""
+    standard_base(root)
+    apply_section({root / "projects/Практика/index.md": (None, "# Практика\n".encode()),
+                   root / "projects/Практика/пример.md": (None, "# Пример карточки\n\n## Выполнение\n\n- Статус: doing\n".encode())})

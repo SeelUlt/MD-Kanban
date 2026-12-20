@@ -18,7 +18,10 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget, QToolTip,
 )
 
-import cards
+from adapter_registry import DEFAULT, select_adapter
+from vault_adapter import ChangeSet, STATUSES, timeline_label
+from vault_transaction import execute
+from vault_fs import digest
 import base_setup
 import materials
 from git_sync import GitError, dirty_paths, run_sync, git, git_author, validate_git_author, configure_git_author
@@ -381,10 +384,10 @@ class MarkdownView(QTextBrowser):
 
 
 class MaterialsField(QFrame):
-    def __init__(self, base, card=None, readonly=False):
+    def __init__(self, base, card=None, readonly=False, link_base=None):
         super().__init__(objectName="materials")
         self.base = base
-        self.card_path = card.path if card else None
+        self.link_base = link_base if card else None
         self.original = card.sources if card else ""
         self.existing_changed = False
         self.setAcceptDrops(not readonly)
@@ -477,8 +480,8 @@ class MaterialsField(QFrame):
             url = QUrl.fromLocalFile(str(path))
         elif not target:
             return
-        elif not url.scheme() and self.card_path:
-            path = (self.card_path.parent / url.path()).resolve()
+        elif not url.scheme() and self.link_base:
+            path = (self.link_base / url.path()).resolve()
             if not path.is_relative_to(self.base) or not path.is_file():
                 QMessageBox.information(self, "Материалы", "Файл по ссылке недоступен.")
                 return
@@ -532,14 +535,15 @@ class DetailDialog(GlassDialog):
         layout.setContentsMargins(23, 21, 23, 19)
         self.title = QLineEdit(card.title, objectName="cardTitle")
         self.title.setAccessibleName("Название")
+        self.title.setReadOnly(card.archived or not board.adapter.can_rename(card))
         layout.addWidget(self.title)
         layout.addWidget(caption(card.section.label, "muted"))
         metadata = QHBoxLayout()
         self.status = GlassComboBox()
         self.status.setAccessibleName("Статус")
-        for key in cards.STATUSES:
+        for key in STATUSES:
             self.status.addItem(TITLES[key], key)
-        self.status.setCurrentIndex(cards.STATUSES.index(card.status))
+        self.status.setCurrentIndex(STATUSES.index(card.status))
         self.tag = QLineEdit(card.tag)
         self.tag.setAccessibleName("Тег")
         self.tag.setPlaceholderText("Тег")
@@ -566,7 +570,8 @@ class DetailDialog(GlassDialog):
         body.addWidget(description_label)
         body.addWidget(self.description)
         body.addWidget(caption("Материалы", "fieldTitle"))
-        self.materials = MaterialsField(board.root, card, readonly=card.archived)
+        self.materials = MaterialsField(board.root, card, readonly=card.archived,
+                                        link_base=board.adapter.link_base(card))
         body.addWidget(self.materials)
         body.addWidget(caption("Журнал", "fieldTitle"))
         journal = "\n\n".join(filter(None, (card.log, "\n".join(status_log))))
@@ -741,7 +746,7 @@ class SectionDialog(GlassDialog):
 
     def fill_types(self, selected=None):
         self.kind.clear()
-        for kind in cards.section_types_for(self.board.root):
+        for kind in self.board.adapter.section_types(self.board.root):
             self.kind.addItem(kind.name, kind)
             if kind == selected:
                 self.kind.setCurrentIndex(self.kind.count() - 1)
@@ -819,9 +824,8 @@ class CardEditor(GlassDialog):
         board = self.parent()
         self.kind.blockSignals(True)
         self.kind.clear()
-        has_template = (board.root / cards.TEMPLATE).is_file()
         for section in board.sections:
-            if not section.academic or has_template:
+            if board.adapter.can_create(board.root, section):
                 self.kind.addItem(section.label, section)
                 if selected == section:
                     self.kind.setCurrentIndex(self.kind.count() - 1)
@@ -836,7 +840,7 @@ class CardEditor(GlassDialog):
         section = self.kind.currentData()
         tag = self.fields["tag"]
         if section and (not tag.text() or tag.text() == self.suggested_tag):
-            self.suggested_tag = "" if section.path in {cards.GENERAL, cards.PROJECTS} else section.name
+            self.suggested_tag = self.parent().adapter.suggested_tag(section)
             tag.setText(self.suggested_tag)
 
     def validate(self):
@@ -1231,6 +1235,8 @@ class Board(QMainWindow):
         self.outcome = None
         self.close_after = False
         self.force_close = False
+        self.adapter = DEFAULT
+        self.adapter_error = ""
         self.known_cards = {}
         self.columns = {}
         self.counts = {}
@@ -1279,9 +1285,7 @@ class Board(QMainWindow):
         directory = TemporaryDirectory(prefix="md-kanban-training-")
         root = Path(directory.name).resolve()
         try:
-            base_setup.standard_base(root)
-            cards.apply_section({root / "projects/Практика/index.md": (None, "# Практика\n".encode()),
-                                 root / "projects/Практика/пример.md": (None, "# Пример карточки\n\n## Выполнение\n\n- Статус: doing\n".encode())})
+            base_setup.training_base(root)
         except (OSError, ValueError) as exc:
             directory.cleanup()
             self.set_status(str(exc), error=True)
@@ -1445,7 +1449,7 @@ class Board(QMainWindow):
         self.board_scroll.setWidget(self.board_content)
         self.board_content.setAutoFillBackground(False)
         board.setSpacing(15)
-        for status in cards.STATUSES:
+        for status in STATUSES:
             column = NeonFrame(objectName="column")
             self.column_frames[status] = column
             column_layout = QVBoxLayout(column)
@@ -1666,10 +1670,17 @@ class Board(QMainWindow):
         if self.root and self.root.is_dir():
             self.location.setText("Тренировочная база" if self.tutorial else self.root.name)
             self.location.setToolTip("Временная папка обучения" if self.tutorial else str(self.root))
-            items, warnings = cards.discover(self.root)
-            self.sections = cards.sections_for(self.root, {card.section for card in items})
+            try:
+                self.adapter = select_adapter(self.root)
+                items, warnings = self.adapter.discover(self.root)
+                self.sections = self.adapter.sections(self.root, {card.section for card in items})
+                self.adapter_error = ""
+            except (OSError, ValueError) as error:
+                self.adapter_error = str(error)
+                items, warnings, self.sections = [], [self.adapter_error], []
         else:
             self.location.setText("Выберите папку базы в настройках")
+            self.adapter, self.adapter_error = DEFAULT, ""
             items, warnings = [], []
             self.sections = []
         self.known_cards = {str(card.path): card for card in items}
@@ -1699,7 +1710,7 @@ class Board(QMainWindow):
 
     def update_controls(self):
         free = self.worker is None
-        writable = free and bool(self.root and self.root.is_dir())
+        writable = free and not self.adapter_error and bool(self.root and self.root.is_dir())
         for widget in (self.local, self.archive, self.new, *self.columns.values()):
             widget.setEnabled(writable)
         cloud_available = self.cloud_available()
@@ -1734,7 +1745,7 @@ class Board(QMainWindow):
         menu.addAction("Добавить раздел…", lambda: self.add_section())
         menu.addAction("Добавить тип раздела…", lambda: self.add_section_type())
         menu.addSeparator()
-        for key in cards.STATUSES:
+        for key in STATUSES:
             if key != card.status:
                 menu.addAction("Переместить → " + TITLES[key], lambda status=key: self.drop_card(str(card.path), status))
         if card.status == "done":
@@ -1762,12 +1773,16 @@ class Board(QMainWindow):
             self.set_status(str(exc), error=True)
 
     def add_section(self, editor=None):
+        if self.adapter_error or not self.adapter.section_types(self.root):
+            self.set_status("Этот адаптер не поддерживает создание разделов.", error=True)
+            return None
         dialog = SectionDialog(editor or self, self)
         if not dialog.exec():
             return None
         try:
-            section, edits = cards.plan_section(self.root, dialog.name.text().strip(), dialog.kind.currentData())
-            self.write_section_files(edits)
+            section, plan = self.adapter.plan_section(self.root, dialog.name.text().strip(), dialog.kind.currentData())
+            self.apply_plan(plan)
+            self.load_cards()
             self.set_status("Раздел создан · " + section.label)
             return section
         except (ValueError, OSError, GitError) as exc:
@@ -1775,22 +1790,31 @@ class Board(QMainWindow):
             return None
 
     def add_section_type(self, parent=None):
+        if self.adapter_error or not self.adapter.section_types(self.root):
+            self.set_status("Этот адаптер не поддерживает создание типов разделов.", error=True)
+            return None
         name, accepted = QInputDialog.getText(parent or self, "Новый тип раздела", "Название")
         if not accepted:
             return None
         try:
-            kind, edits = cards.plan_section_type(self.root, name.strip())
-            self.write_section_files(edits)
+            kind, plan = self.adapter.plan_section_type(self.root, name.strip())
+            self.apply_plan(plan)
+            self.load_cards()
             self.set_status("Тип раздела создан · " + kind.name)
             return kind
         except (ValueError, OSError, GitError) as exc:
             QMessageBox.warning(parent or self, "Новый тип раздела", str(exc))
             return None
 
+    def apply_plan(self, plan):
+        if self.adapter_error:
+            raise ValueError(self.adapter_error)
+        hashes, blocked = execute(self.root, plan, self.capture)
+        if hashes:
+            self.remember({}, blocked, hashes)
+
     def write_section_files(self, edits):
-        blocked = self.capture({path: before for path, (before, _) in edits.items()})
-        cards.apply_section(edits)
-        self.remember({path: after for path, (_, after) in edits.items()}, blocked)
+        self.apply_plan(ChangeSet(edits))
         self.load_cards()
 
     def open_archive(self):
@@ -1799,10 +1823,7 @@ class Board(QMainWindow):
 
     def archive_card(self, card, archived):
         try:
-            blocked = self.capture({card.path: card.raw})
-            raw = cards.set_archived(card, archived)
-            if raw != card.raw:
-                self.remember({card.path: raw}, blocked)
+            self.apply_plan(self.adapter.plan_archive(card, archived))
             self.load_cards()
             self.set_status("Карточка в архиве" if archived else "Карточка возвращена на доску")
             if archived:
@@ -1845,12 +1866,12 @@ class Board(QMainWindow):
         blocked = {}
         for path, before in relatives.items():
             previous = self.pending.get(path)
-            same = previous and before is not None and cards.digest(before) == previous["digest"]
+            same = previous and before is not None and digest(before) == previous["digest"]
             blocked[path] = previous["blocked"] if same else path in dirty
         return blocked
 
     def remember(self, changes, blocked, material_hashes=None):
-        hashes = {path: cards.digest(raw) for path, raw in changes.items()}
+        hashes = {path: digest(raw) for path, raw in changes.items()}
         hashes.update(material_hashes or {})
         for path, sha in hashes.items():
             relative = str(path.relative_to(self.root))
@@ -1866,9 +1887,7 @@ class Board(QMainWindow):
                 self.apply_drop_order(card, status, row)
                 self.load_cards()
                 return
-            blocked = self.capture({card.path: card.raw})
-            updated = cards.move(card, status)
-            self.remember({card.path: updated}, blocked)
+            self.apply_plan(self.adapter.plan_move(card, status))
             self.apply_drop_order(card, status, row)
             self.log_move(card, status)
             self.load_cards()
@@ -1886,24 +1905,17 @@ class Board(QMainWindow):
     def save_card(self, dialog, fields, section, note, chosen, card=None, status=None):
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            path = card.path if card else cards.new_card_path(self.root, fields["title"], section)
-            plan = materials.plan(self.root, path, section, chosen, (self.root / ".git").exists())
+            path = card.path if card else self.adapter.new_card_path(self.root, fields["title"], section)
+            imports = self.adapter.plan_materials(self.root, path, section, chosen, (self.root / ".git").exists())
             fields = fields.copy()
-            links = [line for line in plan.links if line not in fields["sources"].splitlines()]
+            links = [line for line in imports.links if line not in fields["sources"].splitlines()]
             fields["sources"] = "\n".join(filter(None, (fields["sources"], *links)))
-            if card:
-                raw = cards.updated_bytes(card, fields, note, status)
-                if raw == card.raw and not plan.copies:
-                    return True
-                edits = {path: (card.raw, raw)}
-            else:
-                edits = cards.plan_new(self.root, fields, section, note, path=path)
-            edits.update(plan.attributes)
-            blocked = self.capture({**{file: before for file, (before, _) in edits.items()},
-                                    **dict.fromkeys(plan.copies)})
-            with materials.copy_files(plan.copies) as hashes:
-                cards.apply_section(edits)
-            self.remember({file: after for file, (_, after) in edits.items()}, blocked, hashes)
+            plan = (self.adapter.plan_edit(card, fields, note, status) if card else
+                    self.adapter.plan_create(self.root, fields, section, note, path))
+            plan = plan.add_materials(imports)
+            if plan.empty:
+                return True
+            self.apply_plan(plan)
             if card and status and status != card.status:
                 self.log_move(card, status)
             self.load_cards()
@@ -1919,9 +1931,7 @@ class Board(QMainWindow):
 
     def append_note(self, dialog, card, note):
         try:
-            blocked = self.capture({card.path: card.raw})
-            raw = cards.append_journal(card, note)
-            self.remember({card.path: raw}, blocked)
+            self.apply_plan(self.adapter.plan_note(card, note))
             self.load_cards()
             self.set_status("Запись добавлена в журнал")
             return self.known_cards[str(card.path)]
@@ -1933,7 +1943,7 @@ class Board(QMainWindow):
     def log_move(self, card, status):
         relative = str(card.path.relative_to(self.root))
         moves = self.move_log.setdefault(relative, [])
-        moves.append(cards.stamp(f"Статус изменён: {TITLES[card.status]} → {TITLES[status]}."))
+        moves.append(timeline_label(f"Статус изменён: {TITLES[card.status]} → {TITLES[status]}."))
         self.move_log[relative] = moves[-50:]
         if self.tutorial:
             return

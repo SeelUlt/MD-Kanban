@@ -12,8 +12,10 @@ import venv
 
 
 SOURCE = Path(__file__).resolve().parent
-FILES = ("cards.py", "git_sync.py", "glass.py", "main.py", "materials.py", "base_setup.py",
-         "requirements.txt", "md-kanban.png", "README.md", "INSTALL.md", "install.py",
+FILES = ("vault_adapter.py", "vault_fs.py", "vault_transaction.py", "adapter_registry.py",
+         "default_adapter.py", "adapter_lighthouse.py", "adapter_folder_index.py", "adapter_test_fixtures.py",
+         "test_adapter_contract.py", "cards.py", "git_sync.py", "glass.py", "main.py", "materials.py", "base_setup.py",
+         "requirements.txt", "md-kanban.png", "README.md", "INSTALL.md", "ARCHITECTURE.md", "install.py",
          "test_md_kanban.py", "test_final_features.py", ".gitignore", "SECURITY.md",
          "skills/md-kanban-adapter/SKILL.md")
 MARKER = "X-MDKanban-Managed=true"

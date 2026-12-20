@@ -39,12 +39,18 @@ def markdown_link(label, url):
 
 
 def plan(root, card_path, section, inputs, has_git):
+    """Compatibility entry point for callers using the standard layout."""
+    directory = (root / "raw/учеба" / section.name if section.academic
+                 else root / section.path / "исходники") / "md-kanban" / card_path.stem
+    return plan_to(root, card_path, inputs, has_git, directory)
+
+
+def plan_to(root, card_path, inputs, has_git, directory):
     result = MaterialPlan()
     if not inputs:
         return result
-    directory = (root / "raw/учеба" / section.name if section.academic
-                 else root / section.path / "исходники")
-    directory = directory / "md-kanban" / card_path.stem
+    if not directory.is_relative_to(root) or directory.resolve() != directory:
+        raise ValueError("Папка материалов должна быть внутри базы.")
     for original in dict.fromkeys(inputs):
         source = original.resolve(strict=True)
         if not source.is_file():
