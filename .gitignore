@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+*.token
+github-token
+token.txt
+__pycache__/
+*.py[cod]
+.venv/
+build/
+dist/
