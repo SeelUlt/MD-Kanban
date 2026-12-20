@@ -17,7 +17,11 @@ FILES = ("vault_adapter.py", "vault_fs.py", "vault_transaction.py", "adapter_reg
          "test_adapter_contract.py", "cards.py", "git_sync.py", "glass.py", "main.py", "materials.py", "base_setup.py",
          "requirements.txt", "md-kanban.png", "README.md", "INSTALL.md", "ARCHITECTURE.md", "install.py",
          "test_md_kanban.py", "test_final_features.py", ".gitignore", "SECURITY.md",
-         "skills/md-kanban-adapter/SKILL.md")
+         "skills/md-kanban-adapter/SKILL.md", "LICENSE", "THIRD_PARTY_NOTICES.md",
+         "licenses/GPL-3.0.txt", "licenses/LGPL-3.0.txt", "spec.md", "docs/demo.md",
+         "docs/history.md", "docs/security-checklist.md", "examples/p1/todo.md",
+         "examples/p1/task.md", "examples/p1/done.md", "examples/p1/notes.md",
+         "tools/generate_assets.py")
 MARKER = "X-MDKanban-Managed=true"
 
 
