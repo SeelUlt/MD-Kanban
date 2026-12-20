@@ -2,9 +2,10 @@
 from default_adapter import StandardAdapter
 from adapter_lighthouse import LighthouseAdapter
 from adapter_folder_index import FolderIndexAdapter
+from adapter_course_vault import CourseVaultAdapter
 
 DEFAULT = StandardAdapter()
-FORMATS = (LighthouseAdapter(), FolderIndexAdapter())
+FORMATS = (LighthouseAdapter(), FolderIndexAdapter(), CourseVaultAdapter())
 
 def select_adapter(root):
     if root and root.is_dir():

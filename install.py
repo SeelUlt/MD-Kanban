@@ -12,8 +12,9 @@ import venv
 
 
 SOURCE = Path(__file__).resolve().parent
-FILES = ("vault_adapter.py", "vault_fs.py", "vault_transaction.py", "adapter_registry.py",
+FILES = ("tag_values.py", "tag_widgets.py", "test_adapter_tag_picker.py", "vault_adapter.py", "vault_fs.py", "vault_transaction.py", "adapter_registry.py",
          "default_adapter.py", "adapter_lighthouse.py", "adapter_folder_index.py", "adapter_test_fixtures.py",
+         "adapter_course_vault.py", "test_adapter_course_vault.py", "ADAPTER-COURSE.md",
          "test_adapter_contract.py", "cards.py", "git_sync.py", "glass.py", "main.py", "materials.py", "base_setup.py",
          "requirements.txt", "md-kanban.png", "README.md", "INSTALL.md", "ARCHITECTURE.md", "install.py",
          "test_md_kanban.py", "test_final_features.py", ".gitignore", "SECURITY.md",

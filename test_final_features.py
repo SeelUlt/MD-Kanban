@@ -317,6 +317,12 @@ class BoardTest(unittest.TestCase):
             self.assertEqual(board.root, self.root)
             self.assertFalse(board.tutorial_highlights)
             self.assertIsNone(board.columns['done'].tutorial_path)
+            setup.assert_not_called()
+            self.assertEqual(board.tutorial_finish_dialog.windowTitle(), "Окончание обучения")
+            button, = board.tutorial_finish_dialog.buttons()
+            self.assertEqual(button.text(), "Ок")
+            button.click()
+            self.app.processEvents()
             setup.assert_called_once()
             self.assertEqual(self.file.read_bytes(), self.initial)
             board.begin_tutorial()
@@ -325,6 +331,55 @@ class BoardTest(unittest.TestCase):
             self.assertFalse(training.exists())
             self.assertEqual(board.root, self.root)
             self.assertEqual(setup.call_count, 2)
+
+    def test_transfer_welcome_with_fixed_base_shows_once_and_skips_cleanly(self):
+        env = self.board()
+        self.settings.setValue(env.pending_key() + "/local-only", True)
+        with patch.object(main.Board, "start_git", side_effect=AssertionError("No auto-sync")):
+            board = main.Board(str(self.root), transfer_welcome=True)
+            self.boards.append(board)
+            board.show()
+            self.app.processEvents()
+            message = board.welcome_dialog
+            self.assertIsNotNone(message)
+            self.assertEqual(message.windowTitle(), "Добро пожаловать в MD Kanban")
+            self.assertTrue(message.isVisible())
+            next(button for button in message.buttons() if button.text() == "Пропустить").click()
+            self.app.processEvents()
+            self.assertIsNone(board.welcome_dialog)
+            self.assertIsNone(board.settings_dialog)
+            self.assertEqual(board.root, self.root)
+            self.assertTrue(board.local_only)
+        with patch.object(main.Board, "offer_tutorial") as offer:
+            next_board = main.Board(str(self.root), pull_on_open=False, transfer_welcome=True)
+            self.boards.append(next_board)
+            next_board.show()
+            self.app.processEvents()
+            offer.assert_not_called()
+        self.assertEqual(self.file.read_bytes(), self.initial)
+
+    def test_transfer_tutorial_completion_returns_to_local_preselected_base(self):
+        env = self.board()
+        self.settings.setValue(env.pending_key() + "/local-only", True)
+        board = main.Board(str(self.root), pull_on_open=False, transfer_welcome=True)
+        self.boards.append(board)
+        board.show()
+        self.app.processEvents()
+        next(button for button in board.welcome_dialog.buttons() if button.text() == "Начать обучение").click()
+        self.app.processEvents()
+        self.assertNotEqual(board.root, self.root)
+        training = board.root
+        board.tutorial["finishing"] = True
+        board.finish_tutorial()
+        self.assertIsNotNone(board.tutorial_finish_dialog)
+        self.assertTrue(board.tutorial_finish_dialog.isVisible())
+        board.tutorial_finish_dialog.buttons()[0].click()
+        self.app.processEvents()
+        self.assertEqual(board.root, self.root)
+        self.assertTrue(board.local_only)
+        self.assertIsNone(board.settings_dialog)
+        self.assertFalse(training.exists())
+        self.assertEqual(self.file.read_bytes(), self.initial)
 
     def test_settings_create_new_base_and_open_without_repository(self):
         board = self.board()

@@ -2,9 +2,17 @@
 import cards
 import materials
 from vault_adapter import ChangeSet
+from tag_values import split_tags, valid_tag
 
 class StandardAdapter:
     id = "standard"
+    multiple_tags = True
+
+    def explicit_tags(self, card):
+        return split_tags(card.tag, self.multiple_tags)
+
+    def accepts_tag(self, tag):
+        return valid_tag(tag)
 
     def discover(self, root):
         return cards.discover(root)

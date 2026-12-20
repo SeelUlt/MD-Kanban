@@ -22,6 +22,8 @@ from adapter_registry import DEFAULT, select_adapter
 from vault_adapter import ChangeSet, STATUSES, timeline_label
 from vault_transaction import execute
 from vault_fs import digest
+from tag_values import RESERVED, color_key, default_tag_color, first_color_tag, split_tags, tag_key, unique_tags, valid_tag
+from tag_widgets import TagPicker
 import base_setup
 import materials
 from git_sync import GitError, dirty_paths, run_sync, git, git_author, validate_git_author, configure_git_author
@@ -86,7 +88,7 @@ class CardDelegate(QStyledItemDelegate):
 
     def sizeHint(self, option, index):
         card = index.data(ROLE)
-        height = 100 if card and (card.tag or card.deadline) else 78
+        height = 100 if card and (self.view.card_tags(card) or card.deadline) else 78
         return QSize(self.scaled(200), self.scaled(height))
 
     def paint(self, painter, option, index):
@@ -97,8 +99,8 @@ class CardDelegate(QStyledItemDelegate):
         rect = QRectF(option.rect).adjusted(3, 3, -3, -6)
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
-        section_color = self.view.section_colors.get(card.section.key)
-        rim = QColor(section_color or DEFAULT_SECTION_COLOR)
+        tags = self.view.card_tags(card)
+        rim = QColor(self.view.tag_color(first_color_tag(tags), card))
 
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(48, 83, 117, 18))
@@ -158,14 +160,21 @@ class CardDelegate(QStyledItemDelegate):
         painter.setFont(font)
         metrics = painter.fontMetrics()
         tag_y = int(rect.bottom()) - scale(43 if card.deadline else 29)
-        if card.tag:
-            tag = metrics.elidedText(card.tag, Qt.TextElideMode.ElideRight, max(10, usable - scale(14)))
-            bubble = QRectF(text_x, tag_y, metrics.horizontalAdvance(tag) + scale(14), scale(20))
+        offset = 0
+        for position, name in enumerate(tags):
+            room = usable - offset
+            if room < scale(28):
+                break
+            cap = min(room, scale(125)) if position < len(tags)-1 else room
+            label = metrics.elidedText(name, Qt.TextElideMode.ElideRight, max(1, cap-scale(14)))
+            width = metrics.horizontalAdvance(label) + scale(14)
+            bubble = QRectF(text_x+offset, tag_y, width, scale(20))
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor("#e2f0fc"))
+            painter.setBrush(QColor(self.view.tag_color(name, card)).lighter(158))
             painter.drawRoundedRect(bubble, scale(8), scale(8))
-            painter.setPen(QColor("#254963"))
-            painter.drawText(text_x + scale(7), tag_y + scale(14), tag)
+            painter.setPen(QColor("#172f49"))
+            painter.drawText(text_x + offset + scale(7), tag_y + scale(14), label)
+            offset += width + scale(5)
         if card.deadline:
             painter.setPen(QColor("#34536c"))
             date = metrics.elidedText("Срок · " + card.deadline, Qt.TextElideMode.ElideRight, usable)
@@ -202,6 +211,8 @@ class ColumnList(QListWidget):
         self.status = status
         self.zoom = 100
         self.section_colors = {}
+        self.card_tags = lambda card: split_tags(card.tag)
+        self.tag_color = lambda tag,card: default_tag_color(tag)
         self.tutorial_path = None
         self.tutorial_menu = False
         self.pressed_action = None
@@ -544,9 +555,7 @@ class DetailDialog(GlassDialog):
         for key in STATUSES:
             self.status.addItem(TITLES[key], key)
         self.status.setCurrentIndex(STATUSES.index(card.status))
-        self.tag = QLineEdit(card.tag)
-        self.tag.setAccessibleName("Тег")
-        self.tag.setPlaceholderText("Тег")
+        self.tag = TagPicker(self, board, card.tag, card.section)
         self.deadline = QLineEdit(card.deadline)
         self.deadline.setAccessibleName("Дедлайн")
         self.deadline.setPlaceholderText("Дедлайн")
@@ -781,10 +790,11 @@ class CardEditor(GlassDialog):
         select_row.addWidget(self.kind, 1)
         new_section = QPushButton("+ Раздел", toolTip="Добавить раздел")
         new_section.clicked.connect(self.add_section)
+        new_section.setEnabled(bool(parent.adapter.section_types(parent.root)))
         select_row.addWidget(new_section)
         form.addRow("Раздел", select_row)
-        for key, label in {"title": "Название", "tag": "Тег", "deadline": "Дедлайн"}.items():
-            field = QLineEdit()
+        for key, label in {"title": "Название", "tag": "Теги", "deadline": "Дедлайн"}.items():
+            field = TagPicker(self,parent) if key == "tag" else QLineEdit()
             if key == "deadline":
                 field.setPlaceholderText("Например, 2026-12-23")
             self.fields[key] = field
@@ -796,6 +806,7 @@ class CardEditor(GlassDialog):
         form.addRow("Материалы", self.materials)
         self.suggested_tag = ""
         self.kind.currentIndexChanged.connect(self.suggest_tag)
+        self.suggest_tag()
         self.note_field = QPlainTextEdit()
         self.note_field.setPlaceholderText("Что изменилось или что нужно помнить")
         self.note_field.setFixedHeight(74)
@@ -839,8 +850,9 @@ class CardEditor(GlassDialog):
     def suggest_tag(self):
         section = self.kind.currentData()
         tag = self.fields["tag"]
-        if section and (not tag.text() or tag.text() == self.suggested_tag):
-            self.suggested_tag = self.parent().adapter.suggested_tag(section)
+        if section and tag.text() == self.suggested_tag:
+            board = self.parent()
+            self.suggested_tag = board.adapter.suggested_tag(section) or ("Обучение" if board.tutorial else "")
             tag.setText(self.suggested_tag)
 
     def validate(self):
@@ -974,9 +986,9 @@ class SettingsDialog(GlassDialog):
         appearance_form.setContentsMargins(15, 15, 15, 15)
         appearance_form.setVerticalSpacing(9)
         self.color_section = GlassComboBox()
-        for section in parent.sections:
-            self.color_section.addItem(section.label, section.key)
-        appearance_form.addRow("Раздел", self.color_section)
+        for name in sorted(parent.available_tags(),key=tag_key):
+            self.color_section.addItem(name,color_key(name))
+        appearance_form.addRow("Тег", self.color_section)
         color_row = QHBoxLayout()
         self.color_sample = QFrame()
         self.color_sample.setFixedSize(38, 29)
@@ -991,7 +1003,7 @@ class SettingsDialog(GlassDialog):
         self.color_button.clicked.connect(self.choose_color)
         self.default_button.clicked.connect(self.reset_color)
         self.update_color_sample()
-        tabs.addTab(appearance, "Цвета разделов")
+        tabs.addTab(appearance, "Цвета тегов")
         if parent.tutorial:
             tabs.setTabEnabled(0, False)
             tabs.setCurrentIndex(1)
@@ -1011,7 +1023,7 @@ class SettingsDialog(GlassDialog):
         if parent.tutorial_action("color"):
             card = parent.known_cards.get(str(parent.tutorial["card"]))
             if card:
-                index = self.color_section.findData(card.section.key)
+                index = self.color_section.findData(color_key(parent.primary_tag(card)))
                 if index >= 0:
                     self.color_section.setCurrentIndex(index)
             self.highlight_color_step()
@@ -1020,8 +1032,9 @@ class SettingsDialog(GlassDialog):
         if not self.parent().tutorial_action("color") or not hasattr(self, "buttons"):
             return
         card = self.parent().known_cards.get(str(self.parent().tutorial["card"]))
-        target_selected = bool(card and self.color_section.currentData() == card.section.key)
-        changed = bool(card and self.section_colors.get(card.section.key) != self.color_original.get(card.section.key))
+        key = color_key(self.parent().primary_tag(card)) if card else None
+        target_selected = bool(card and self.color_section.currentData() == key)
+        changed = bool(card and self.section_colors.get(key) != self.color_original.get(key))
         set_neon(self.color_section, not target_selected and not changed)
         set_neon(self.color_button, target_selected and not changed)
         set_neon(self.buttons.button(QDialogButtonBox.StandardButton.Save), changed)
@@ -1037,7 +1050,7 @@ class SettingsDialog(GlassDialog):
 
     def update_color_sample(self):
         key = self.color_section.currentData()
-        color = self.section_colors.get(key, DEFAULT_SECTION_COLOR)
+        color = self.section_colors.get(key, default_tag_color(self.color_section.currentText()))
         self.color_sample.setStyleSheet(f"background: #f5faff; border: 3px solid {color}; border-radius: 8px;")
         self.color_button.setEnabled(key is not None)
         self.default_button.setEnabled(key in self.section_colors)
@@ -1045,7 +1058,7 @@ class SettingsDialog(GlassDialog):
 
     def choose_color(self):
         key = self.color_section.currentData()
-        chosen = QColorDialog.getColor(QColor(self.section_colors.get(key, DEFAULT_SECTION_COLOR)), self, "Цвет рамки")
+        chosen = QColorDialog.getColor(QColor(self.section_colors.get(key, default_tag_color(self.color_section.currentText()))), self, "Цвет тега")
         if chosen.isValid():
             self.section_colors[key] = chosen.name()
             self.update_color_sample()
@@ -1208,7 +1221,7 @@ class GitWorker(QThread):
 
 
 class Board(QMainWindow):
-    def __init__(self, directory=None, pull_on_open=True):
+    def __init__(self, directory=None, pull_on_open=True, transfer_welcome=False):
         super().__init__()
         self.setWindowTitle("MD Kanban")
         self.resize(1140, 760)
@@ -1216,6 +1229,9 @@ class Board(QMainWindow):
         root = directory or self.settings.value("root", "")
         self.root = Path(root).expanduser().resolve() if root else None
         self.tutorial = None
+        self.transfer_welcome = transfer_welcome
+        self.welcome_dialog = None
+        self.tutorial_finish_dialog = None
         self.tutorial_highlights = []
         self.color_raw = None
         self.color_error = ""
@@ -1252,7 +1268,9 @@ class Board(QMainWindow):
         self.load_cards()
         if token_problem:
             self.set_status(token_problem, error=True)
-        if pull_on_open and self.root and self.root.is_dir():
+        if self.transfer_welcome and not self.settings.value("tutorial/transfer-welcome-v1", False, bool):
+            QTimer.singleShot(0, self.offer_tutorial)
+        elif pull_on_open and self.root and self.root.is_dir():
             QTimer.singleShot(0, lambda: self.start_git("pull"))
         elif pull_on_open and not self.root:
             QTimer.singleShot(0, self.offer_tutorial)
@@ -1263,21 +1281,38 @@ class Board(QMainWindow):
         ("edit", "Отредактируйте карточку", "Откройте её двойным кликом, измените описание и сохраните.", "board_content"),
         ("commit", "Локальное сохранение", "Нажмите значок диска. В обучении это имитация коммита.", "local"),
         ("push", "Облачное сохранение", "Нажмите значок облака. Учебная отправка не обращается к сети.", "cloud"),
-        ("color", "Цвет раздела", "Откройте меню карточки ⋯ → «Цвет раздела» или настройки цветов. Выберите новый цвет.", "configure"),
+        ("color", "Цвет тега", "Откройте меню карточки ⋯ → «Цвет тега» или настройки цветов. Выберите новый цвет.", "configure"),
         ("archive", "Архив", "Откройте меню созданной карточки в «Готово» и выберите «В архив».", "board_content"),
     )
 
     def offer_tutorial(self):
+        if self.welcome_dialog is not None or self.tutorial:
+            return
         answer = QMessageBox(self)
+        self.welcome_dialog = answer
+        answer.setTextFormat(Qt.TextFormat.PlainText)
         answer.setWindowTitle("Добро пожаловать в MD Kanban")
         answer.setText("Пройти короткое обучение на отдельной тренировочной базе?")
+        if self.transfer_welcome:
+            answer.setInformativeText("Рабочая база не изменится. Обучение можно пропустить и открыть снова кнопкой «?».")
         start = answer.addButton("Начать обучение", QMessageBox.ButtonRole.AcceptRole)
-        answer.addButton("Пропустить", QMessageBox.ButtonRole.RejectRole)
-        answer.exec()
-        if answer.clickedButton() == start:
-            self.begin_tutorial()
-        else:
-            self.open_settings()
+        skip = answer.addButton("Пропустить", QMessageBox.ButtonRole.RejectRole)
+        answer.setDefaultButton(start)
+        answer.setEscapeButton(skip)
+
+        def continue_startup(_result):
+            self.welcome_dialog = None
+            if self.transfer_welcome:
+                self.settings.setValue("tutorial/transfer-welcome-v1", True)
+                self.settings.sync()
+            if answer.clickedButton() is start:
+                self.begin_tutorial()
+            elif not self.transfer_welcome:
+                self.open_settings()
+            answer.deleteLater()
+
+        answer.finished.connect(continue_startup)
+        answer.open()
 
     def begin_tutorial(self):
         if self.worker or self.tutorial:
@@ -1345,7 +1380,7 @@ class Board(QMainWindow):
         QToolTip.showText(widget.mapToGlobal(widget.rect().bottomLeft() + QPoint(0, 6)),
                           instruction, widget, widget.rect(), 8000)
 
-    def tutorial_event(self, action, path=None, section=None):
+    def tutorial_event(self, action, path=None, section=None, tag=None):
         if not self.tutorial or self.tutorial.get("finishing"):
             return
         index = self.tutorial["step"]
@@ -1359,9 +1394,13 @@ class Board(QMainWindow):
             card = self.known_cards.get(str(self.tutorial["card"]))
             if card and card.section != section:
                 return
+        if action == "color" and tag is not None:
+            card = self.known_cards.get(str(self.tutorial["card"]))
+            if card and tag_key(self.primary_tag(card)) != tag_key(tag):
+                return
         if index + 1 == len(self.TUTORIAL_STEPS):
             self.tutorial["finishing"] = True
-            self.tutorial_label.setText("Обучение завершено. Переходим к настройке базы.")
+            self.tutorial_label.setText("Обучение завершено.")
             QTimer.singleShot(0, self.finish_tutorial)
         else:
             self.tutorial["step"] += 1
@@ -1371,6 +1410,7 @@ class Board(QMainWindow):
         if not self.tutorial:
             return
         training = self.tutorial
+        completed = bool(training.get("finishing"))
         self.clear_tutorial_highlights()
         self.tutorial = None
         self.root = training["previous_root"]
@@ -1379,7 +1419,27 @@ class Board(QMainWindow):
         self.tutorial_panel.hide()
         self.load_pending()
         self.load_cards()
-        self.open_settings()
+        if completed:
+            message = QMessageBox(self)
+            self.tutorial_finish_dialog = message
+            message.setWindowTitle("Окончание обучения")
+            message.setTextFormat(Qt.TextFormat.PlainText)
+            message.setText("Обучение пройдено.")
+            message.setInformativeText("Открыта рабочая база." if self.transfer_welcome else "Далее можно настроить рабочую базу.")
+            button = message.addButton("Ок", QMessageBox.ButtonRole.AcceptRole)
+            message.setDefaultButton(button)
+            message.setEscapeButton(button)
+
+            def acknowledge(_result):
+                self.tutorial_finish_dialog = None
+                if not self.transfer_welcome:
+                    self.open_settings()
+                message.deleteLater()
+
+            message.finished.connect(acknowledge)
+            message.open()
+        elif not self.transfer_welcome:
+            self.open_settings()
 
     def tool_button(self, icon, label, action):
         button = QToolButton()
@@ -1644,8 +1704,10 @@ class Board(QMainWindow):
                     self.persist_section_colors(dialog.section_colors)
                     if self.tutorial_action("color"):
                         card = self.known_cards.get(str(self.tutorial["card"]))
-                        if card and dialog.color_original.get(card.section.key) != dialog.section_colors.get(card.section.key):
-                            self.tutorial_event("color", section=card.section)
+                        tag = self.primary_tag(card) if card else ""
+                        key = color_key(tag)
+                        if tag and dialog.color_original.get(key) != dialog.section_colors.get(key):
+                            self.tutorial_event("color", tag=tag)
                 except (OSError, ValueError, GitError) as exc:
                     self.set_status(str(exc), error=True)
                     return
@@ -1659,6 +1721,67 @@ class Board(QMainWindow):
                 self.show()
                 self.raise_()
                 self.activateWindow()
+
+    def card_tags(self, card):
+        explicit = self.adapter.explicit_tags(card)
+        inherited = self.adapter.suggested_tag(card.section)
+        return explicit or ([inherited] if inherited else [])
+
+    def primary_tag(self, card):
+        return first_color_tag(self.card_tags(card))
+
+    def custom_tags(self):
+        if self.tutorial:
+            return self.tutorial.get("custom_tags", [])
+        if not self.root:
+            return []
+        try:
+            values = json.loads(self.settings.value(self.pending_key() + "/custom-tags", "[]", str))
+            return unique_tags(x for x in values if isinstance(x,str)) if isinstance(values,list) else []
+        except (ValueError,TypeError):
+            return []
+
+    def register_tag(self, name):
+        if not valid_tag(name) or not self.adapter.accepts_tag(name):
+            raise ValueError("Такое имя тега не поддерживается.")
+        names = unique_tags([*self.custom_tags(),name])
+        if self.tutorial:
+            self.tutorial["custom_tags"] = names
+        elif self.root:
+            self.settings.setValue(self.pending_key() + "/custom-tags", json.dumps(names,ensure_ascii=False))
+            self.settings.sync()
+
+    def available_tags(self):
+        visible = [tag for c in self.known_cards.values() for tag in self.card_tags(c)
+                   if tag_key(tag) not in RESERVED]
+        inherited = [self.adapter.suggested_tag(section) for section in self.sections]
+        return unique_tags([*visible,*inherited,*self.custom_tags()])
+
+    def tag_color(self, tag, card=None):
+        if not tag:
+            return DEFAULT_SECTION_COLOR
+        # A legacy per-section color is a fallback for the inherited tag only.
+        default = default_tag_color(tag)
+        if card and tag_key(tag)==tag_key(self.adapter.suggested_tag(card.section)):
+            default = self.section_colors.get(card.section.key, default)
+        return self.section_colors.get(color_key(tag),default)
+
+    def set_tag_color(self, tag, color):
+        if not tag or not base_setup.COLOR.fullmatch(color):
+            raise ValueError("Требуются имя тега и цвет.")
+        if self.section_colors.get(color_key(tag))==color:
+            return
+        self.persist_section_colors({**self.section_colors,color_key(tag):color})
+        self.set_status("Цвет тега сохранён в базе")
+        self.tutorial_event("color",tag=tag)
+
+    def change_tag_color(self, tag, parent=None, card=None):
+        chosen = QColorDialog.getColor(QColor(self.tag_color(tag,card)),parent or self,f"Цвет тега «{tag}»")
+        if chosen.isValid():
+            try:
+                self.set_tag_color(tag,chosen.name())
+            except (OSError,ValueError,GitError) as exc:
+                self.set_status(str(exc),error=True)
 
     def load_cards(self):
         self.load_section_colors()
@@ -1698,6 +1821,8 @@ class Board(QMainWindow):
                 if str(card.path) in selected_paths:
                     view.setCurrentItem(item)
             view.section_colors = self.section_colors
+            view.card_tags = self.card_tags
+            view.tag_color = self.tag_color
             self.counts[status].setText(str(view.count()))
             view.verticalScrollBar().setValue(scroll_positions[status])
         self.archive.setToolTip(f"Архив завершённых задач · {len(items) - len(active)}")
@@ -1739,11 +1864,19 @@ class Board(QMainWindow):
         menu = TutorialMenu(self)
         menu.addAction("Развернуть", lambda: self.show_card(card))
         menu.addSeparator()
-        color_action = menu.addAction("Цвет раздела…", lambda: self.change_section_color(card.section))
-        if self.tutorial_action("color", card.path):
-            menu.highlighted_action = color_action
-        menu.addAction("Добавить раздел…", lambda: self.add_section())
-        menu.addAction("Добавить тип раздела…", lambda: self.add_section_type())
+        primary = self.primary_tag(card)
+        if primary:
+            color_action = menu.addAction(f"Цвет тега «{primary}»…", lambda: self.change_tag_color(primary,card=card))
+            if self.tutorial_action("color", card.path):
+                menu.highlighted_action = color_action
+        others = [name for name in self.card_tags(card) if name != primary and tag_key(name) not in RESERVED]
+        if others:
+            submenu = menu.addMenu("Другие теги…")
+            for name in others:
+                submenu.addAction(name, lambda t=name: self.change_tag_color(t,card=card))
+        if self.adapter.section_types(self.root):
+            menu.addAction("Добавить раздел…", lambda: self.add_section())
+            menu.addAction("Добавить тип раздела…", lambda: self.add_section_type())
         menu.addSeparator()
         for key in STATUSES:
             if key != card.status:
@@ -2069,6 +2202,7 @@ def main():
     parser = argparse.ArgumentParser(description="Доска задач для локальной Markdown-базы")
     parser.add_argument("--base", help="Корневая папка базы для этого запуска")
     parser.add_argument("--initial-base", help="Папка по умолчанию при отсутствии настроенной базы")
+    parser.add_argument("--transfer-welcome", action="store_true", help=argparse.SUPPRESS)
     options = parser.parse_args()
     app = QApplication(sys.argv[:1])
     app.setApplicationName("MD Kanban")
@@ -2077,7 +2211,7 @@ def main():
     app.setWindowIcon(QIcon(str(Path(__file__).with_name("md-kanban.png"))))
     install_theme(app)
     initial = options.initial_base if not QSettings().value("root", "") else None
-    window = Board(options.base or initial)
+    window = Board(options.base or initial, transfer_welcome=options.transfer_welcome)
     window.show()
     return app.exec()
 

@@ -215,6 +215,16 @@ def plan_new(root, fields, section, note, path=None):
 
 class LighthouseAdapter(StandardAdapter):
     id = "lighthouse-phase"
+    multiple_tags = False
+
+    def accepts_tag(self, tag):
+        if not super().accepts_tag(tag):
+            return False
+        try:
+            _lh_line(tag)
+        except ValueError:
+            return False
+        return True
 
     def supports(self, root):
         marker = root / "AGENTS.md"

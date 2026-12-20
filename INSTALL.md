@@ -3,7 +3,7 @@
 Нужны Python 3.11+, Git, Git LFS и графическая сессия Linux. В терминале из каталога распакованного приложения:
 
 ```bash
-sudo apt install python3-venv libxcb-cursor0 git git-lfs
+sudo apt install python3-venv git git-lfs libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libxkbcommon-x11-0
 python3 install.py
 ```
 
